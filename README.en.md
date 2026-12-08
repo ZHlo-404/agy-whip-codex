@@ -26,23 +26,30 @@ A dual-engine orchestrator & sidebar monitor plugin for **Google Antigravity + O
 
 <table>
   <tr>
-    <th width="50%">Dark Mode · Quota Rings, Model Popover & Capsule Slider</th>
+    <th width="50%">Dark Mode · Quota Rings, Capsule Slider & Job Monitor</th>
+    <th width="50%">Light Mode · Model Popover Menu & Dual-Engine Switch</th>
+  </tr>
+  <tr>
+    <td align="center" valign="top">
+      <img src="./assets/preview-dark-overview.png" alt="Dark mode: 72px quota donut rings, Antigravity/Codex switch, chunky capsule effort slider, and job monitor" width="100%" />
+    </td>
+    <td align="center" valign="top">
+      <img src="./assets/preview-light-popover.png" alt="Light mode: single-line custom model popover menu, custom model ID entry, and light theme" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <th width="50%">Dark Mode · Conversation Blackboard (Contracts & Feed)</th>
     <th width="50%">Light Mode · Colored Git Diff & Rework Review</th>
   </tr>
   <tr>
     <td align="center" valign="top">
-      <img src="./assets/preview-dark-overview.png" alt="Dark mode: 72px quota donut rings, Antigravity/Codex switch, single-line model popover, chunky capsule effort slider, and job monitor" width="100%" />
+      <img src="./assets/preview-board.png" alt="Dark mode: conversation blackboard with pinned contracts and async multi-agent messages" width="100%" />
     </td>
     <td align="center" valign="top">
-      <img src="./assets/preview-light-diff.png" alt="Light mode: colored Git Diff, clickable file pills, and rework whip composer" width="100%" />
+      <img src="./assets/preview-light-diff.png" alt="Light mode: colored Git Diff, clickable file pills, rework whip composer, and Dragon-Speak dock" width="100%" />
     </td>
   </tr>
 </table>
-
-<div align="center">
-  <p><strong>Conversation Blackboard · Pinned Contracts & Async Multi-Agent Feed</strong></p>
-  <img src="./assets/preview-board.png" alt="Conversation blackboard with pinned contracts and async multi-agent messages" width="480" />
-</div>
 
 ---
 

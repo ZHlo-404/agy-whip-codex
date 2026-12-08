@@ -26,23 +26,30 @@
 
 <table>
   <tr>
-    <th width="50%">深色模式 · 额度圆环、模型弹窗与胶囊滑块</th>
-    <th width="50%">浅色模式 · 彩色 Git Diff 与返工验收</th>
+    <th width="50%">深色模式 · 额度圆环、胶囊滑块与任务监控</th>
+    <th width="50%">浅色模式 · 单行弹出模型菜单与双引擎切换</th>
   </tr>
   <tr>
     <td align="center" valign="top">
-      <img src="./assets/preview-dark-overview.png" alt="深色模式：72px 额度双圆环、Antigravity 与 Codex 引擎切换、单行弹出模型菜单、粗胶囊思考强度滑块与任务监控" width="100%" />
+      <img src="./assets/preview-dark-overview.png" alt="深色模式：72px 额度双圆环、Antigravity 与 Codex 引擎切换、粗胶囊思考强度滑块与任务监控" width="100%" />
     </td>
     <td align="center" valign="top">
-      <img src="./assets/preview-light-diff.png" alt="浅色模式：彩色 Git Diff、文件直开胶囊与返工抽鞭子输入框" width="100%" />
+      <img src="./assets/preview-light-popover.png" alt="浅色模式：单行自定义弹出式模型菜单展开态、自定义模型 ID 与浅色主题" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <th width="50%">深色模式 · 会话级协作黑板（置顶契约与多 Agent 留言）</th>
+    <th width="50%">浅色模式 · 彩色 Git Diff、文件直开与抽鞭子返工</th>
+  </tr>
+  <tr>
+    <td align="center" valign="top">
+      <img src="./assets/preview-board.png" alt="深色模式：会话级协作黑板、置顶契约与多 Agent 异步留言流" width="100%" />
+    </td>
+    <td align="center" valign="top">
+      <img src="./assets/preview-light-diff.png" alt="浅色模式：彩色 Git Diff、文件直开胶囊、抽鞭子返工输入框与龙语开关" width="100%" />
     </td>
   </tr>
 </table>
-
-<div align="center">
-  <p><strong>会话级「协作黑板」· 置顶契约与多 Agent 异步留言</strong></p>
-  <img src="./assets/preview-board.png" alt="协作黑板：置顶契约与多 Agent 异步留言流" width="480" />
-</div>
 
 ---
 
