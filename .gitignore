@@ -1,0 +1,27 @@
+node_modules/
+dist/
+
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.temp
+.env
+.env.*
+
+coverage/
+.nyc_output/
+.cache/
+.tmp/
+tmp/
+temp/
+*.tsbuildinfo
+
+# Runtime files if a development data directory is placed at the repo root
+/plugin_data/
+/jobs.json
+/jobs.lock
+/settings.json
+/boards/
+/signals/
+/worktrees/

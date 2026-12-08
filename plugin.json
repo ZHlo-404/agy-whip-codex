@@ -1,0 +1,15 @@
+{
+  "name": "codex-overseer",
+  "displayName": "Codex 监工",
+  "version": "2.0.0",
+  "description": "Antigravity as Brain, Codex as Builder — switchable Antigravity/Codex sidebar console with live quota rings, popover model picker, capsule effort slider, thread continuity, Git worktrees, and blackboard.",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "打开 Codex 监工侧边栏查看额度、模型设置和任务状态",
+    "让 Codex 实现这个需求，完成后由你审查 git diff 并跑测试验收",
+    "派只读模式的 Codex 对当前改动做一次深度 Code Review"
+  ],
+  "author": "ZHlo-404",
+  "homepage": "https://github.com/ZHlo-404/agy-whip-codex",
+  "repository": "https://github.com/ZHlo-404/agy-whip-codex"
+}

@@ -1,0 +1,1557 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import {
+  boardPinFields, boardPostFields, boardReadFields, clearBoard, listBoardSummaries,
+  postBoardMessage, readBoard, removeBoardPin, upsertBoardPin,
+} from "./board-store.mjs";
+import {
+  DRAGON_SPEAK_ENUM, createDragonSpeakTracker,
+} from "./dragon-speak.mjs";
+import {
+  AGENT_NAME, BACKEND_ENUM, DEFAULT_SETTINGS, EFFORT_SCHEMA, LAUNCH_CLAIM_DEADLINE_MS,
+  MAX_MODEL_RESPONSE_CHARS, MAX_PROMPTS_PER_JOB, MAX_STORED_PROMPT_CHARS, REQUIRED_SESSION_ID, SANDBOX_ENUM,
+  SESSION_ID_SCHEMA, addJobEvent, archiveResponseText, buildTurnResponse, createJobStore,
+  defaultAgentName, finishJobRecord, isPidAlive, ownerPid, sliceResponseText, snapshotResponses, summarizeJob,
+} from "./job-store.mjs";
+import { CodexAppServerClient, collectGitInfo, worktreeGit } from "./codex-runtime.mjs";
+import { buildQuotaView, isQuotaExhaustedError, normalizeRateLimitsPayload } from "./rate-limits.mjs";
+import { createUpdateChecker, parseGithubRepoSlug } from "./update-check.mjs";
+import { formatJobWorkspace } from "./workspace.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = path.resolve(__dirname, "..");
+const dragonSpeakTracker = createDragonSpeakTracker({
+  corpusPath: path.join(PLUGIN_ROOT, "skills", "codex-overseer", "references", "dragon-speak-corpus.md"),
+});
+
+function parseArg(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && idx + 1 < process.argv.length) return process.argv[idx + 1];
+  const prefix = `${flag}=`;
+  const eq = process.argv.find((a) => a.startsWith(prefix));
+  return eq ? eq.slice(prefix.length) : undefined;
+}
+
+const INSTANCE_ID = `inst_${process.pid}_${crypto.randomBytes(8).toString("hex")}`;
+const store = createJobStore({
+  dataDir: parseArg("--data-dir") ||
+    process.env.PLUGIN_DATA ||
+    path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", path.basename(PLUGIN_ROOT)),
+  instanceId: INSTANCE_ID,
+});
+const { DATA_DIR, WORKTREES_DIR } = store;
+const APP_URI = "ui://codex-overseer/monitor.html";
+const PKG_MANIFEST = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "package.json"), "utf8"));
+const VERSION = PKG_MANIFEST.version;
+const updateChecker = createUpdateChecker({
+  dataDir: DATA_DIR,
+  instanceId: INSTANCE_ID,
+  currentVersion: VERSION,
+  repoSlug: parseGithubRepoSlug(PKG_MANIFEST.repository?.url),
+});
+const RECONCILE_INTERVAL_MS = 4_000;
+const QUOTA_REFRESH_INTERVAL_MS = 5 * 60_000;
+const QUOTA_AUTO_MIN_INTERVAL_MS = 60_000;
+const QUOTA_UNSUPPORTED_RECHECK_MS = 30 * 60_000;
+const QUOTA_RETRY_COOLDOWN_MS = 15_000;
+
+let nextReconcileAt = 0;
+let metadataProbeInFlight;
+let lastEngineError;
+
+function reconcileIfNeeded(jobs = store.loadJobs()) {
+  if (Date.now() < nextReconcileAt) return jobs;
+  nextReconcileAt = Date.now() + RECONCILE_INTERVAL_MS;
+  if (!jobs.some((job) => job.status === "running")) return jobs;
+  try {
+    const { recoveredCount } = store.reconcileStaleJobs();
+    return recoveredCount ? store.loadJobs() : jobs;
+  } catch (error) {
+    // Recovery is best-effort; snapshot reads must never fail because of lock contention.
+    process.emitWarning(`Could not reconcile Codex jobs (${error.code || error.name}).`);
+    return jobs;
+  }
+}
+
+function findScopedJob(jobs, jobId, sessionId) {
+  return jobs.find((job) => job.jobId === jobId && (!sessionId || job.sessionId === sessionId));
+}
+
+function findJob(jobId, sessionId) {
+  return findScopedJob(store.loadJobs(), jobId, sessionId);
+}
+
+function jobNotFound(jobId) {
+  return textResult(`未找到任务 job_id=${jobId}`, true);
+}
+
+function cleanupJobSidecar(cleanup) {
+  try {
+    cleanup();
+  } catch (error) {
+    process.emitWarning(`Job sidecar cleanup failed (${error.code || error.name}).`);
+  }
+}
+
+function failRunnerLaunch(jobId, whipCount, launchNonce, error) {
+  const message = `启动后台 Codex Runner 失败: ${error.message}`;
+  let failed = false;
+  store.updateJobs((jobs) => {
+    const job = jobs.find((target) => target.jobId === jobId);
+    if (job?.status !== "running" || job.whipCount !== whipCount || job.launchNonce !== launchNonce) return;
+    delete job.launchNonce;
+    delete job.launchDeadlineAt;
+    failed = true;
+    return [finishJobRecord(job, "failed", message, "error", message)];
+  });
+  if (failed) cleanupJobSidecar(() => store.removeTurnInput(jobId, whipCount, launchNonce));
+  return failed;
+}
+
+function spawnDetachedRunner(jobId, whipCount, launchNonce) {
+  const child = spawn(process.execPath, [
+    path.join(PLUGIN_ROOT, "scripts", "job-runner.mjs"),
+    "--detach-launch", "--data-dir", DATA_DIR, "--job", jobId, "--whip", String(whipCount), "--nonce", launchNonce,
+  ], { detached: true, stdio: "ignore", windowsHide: true });
+  child.once("error", (error) => {
+    try {
+      failRunnerLaunch(jobId, whipCount, launchNonce, error);
+    } catch (failure) {
+      process.emitWarning(`Could not record failed runner launch (${failure.code || failure.name}).`);
+    }
+  });
+  child.unref();
+}
+
+function launchRunner(job) {
+  const { jobId, whipCount, launchNonce } = job;
+  try {
+    spawnDetachedRunner(jobId, whipCount, launchNonce);
+    return false;
+  } catch (error) {
+    return failRunnerLaunch(jobId, whipCount, launchNonce, error);
+  }
+}
+
+function abortJob(jobId, sessionId, reason, expectedWhipCount) {
+  let result;
+  let cleanup;
+  store.updateJobs((jobs) => {
+    const job = findScopedJob(jobs, jobId, sessionId);
+    if (!job) return;
+    if (job.status !== "running") {
+      result = { ok: true, message: `任务 ${jobId} 当前未在运行` };
+      return;
+    }
+    const { whipCount, launchNonce } = job;
+    if (expectedWhipCount !== undefined && whipCount !== expectedWhipCount) {
+      result = { ok: false, message: `任务 ${jobId} 已进入第 ${whipCount} 鞭，请刷新后再操作` };
+      return;
+    }
+    if (launchNonce) {
+      delete job.launchNonce;
+      delete job.launchDeadlineAt;
+      cleanup = () => store.removeTurnInput(jobId, whipCount, launchNonce);
+      result = { ok: true, message: `已中止尚未启动的任务 (${jobId})` };
+      return [finishJobRecord(job, "aborted", reason, "abort", reason)];
+    }
+    if (!store.isJobOwnerAlive(job)) {
+      const message = `后台 Runner 已退出，已将任务 (${jobId}) 标记为中止`;
+      cleanup = () => store.removeAbortSignal(jobId, whipCount);
+      result = { ok: true, message };
+      return [finishJobRecord(job, "aborted", message, "abort", message)];
+    }
+
+    const now = new Date().toISOString();
+    store.writeAbortSignal(jobId, whipCount, {
+      ownerInstanceId: job.ownerInstanceId, sessionId: job.sessionId, reason, requestedAt: now,
+    });
+    job.abortRequestedAt = now;
+    addJobEvent(job, "abort", `已提交急停请求：${reason}`);
+    result = { ok: true, message: `已提交急停请求 (${jobId})，等待后台 Runner 响应` };
+    return [];
+  });
+  if (cleanup) cleanupJobSidecar(cleanup);
+  return result;
+}
+
+function engineSnapshot(jobs) {
+  return {
+    state: metadataProbeInFlight?.updateModels ? "starting" : lastEngineError ? "error" : "idle",
+    runningJobs: jobs.filter((job) => job.status === "running").length,
+    lastError: lastEngineError,
+  };
+}
+
+function saveProbedRateLimits(res, order) {
+  if (order === undefined) return "刷新 Codex 额度失败";
+  const nowMs = Date.now();
+  let unsupported = Boolean(res.rateLimitsUnsupported);
+  try {
+    if (res.rateLimitsRaw != null) {
+      const normalized = normalizeRateLimitsPayload(res.rateLimitsRaw, { observedAtMs: nowMs, isPartial: false });
+      if (normalized.status === "ok") {
+        store.commitRateLimitsObservation({ order, normalized, nowMs });
+        return;
+      }
+      unsupported ||= normalized.status === "unsupported";
+    }
+  } catch (error) {
+    process.emitWarning(`Could not save Codex quota (${error.code || error.name}).`);
+  }
+  try {
+    store.recordRateLimitsFailure({ order, nowMs, unsupported, cooldownMs: QUOTA_RETRY_COOLDOWN_MS });
+  } catch (error) {
+    process.emitWarning(`Could not record Codex quota failure (${error.code || error.name}).`);
+  }
+  return unsupported ? "Codex 额度不可用" : "刷新 Codex 额度失败";
+}
+
+function runMetadataProbe({ bypassCooldown = false, updateModels = true } = {}) {
+  if (metadataProbeInFlight) {
+    if (!updateModels || metadataProbeInFlight.includeModels) {
+      metadataProbeInFlight.updateModels ||= updateModels;
+      return metadataProbeInFlight.promise;
+    }
+    return metadataProbeInFlight.promise.then(() => runMetadataProbe({ bypassCooldown, updateModels }));
+  }
+  if (!bypassCooldown && Date.now() < store.loadRateLimits().refresh.nextAttemptAtMs) {
+    return Promise.resolve({ quotaError: "额度刷新暂缓，请稍后重试" });
+  }
+  const client = new CodexAppServerClient({
+    clientVersion: VERSION, version: VERSION, dataDir: DATA_DIR, pluginRoot: PLUGIN_ROOT,
+  });
+  const flight = { client, updateModels, includeModels: updateModels };
+  metadataProbeInFlight = flight;
+  flight.promise = new Promise((resolve) => setImmediate(resolve)).then(async () => {
+    const cancelled = { modelsError: "模型刷新已取消", quotaError: "额度刷新已取消" };
+    try {
+      if (metadataProbeInFlight !== flight) return cancelled;
+      let order;
+      try {
+        order = store.reserveRateLimitsOrder();
+      } catch (error) {
+        process.emitWarning(`Could not reserve Codex quota order (${error.code || error.name}).`);
+      }
+      let res;
+      try {
+        res = await client.probeMetadata({ timeoutMs: 15_000, quotaTimeoutMs: 5_000, includeModels: flight.includeModels });
+      } catch (error) {
+        res = { modelsError: error };
+      }
+      if (metadataProbeInFlight !== flight) return cancelled;
+      const quotaError = saveProbedRateLimits(res, order);
+
+      if (flight.updateModels) {
+        try {
+          if (!res.models?.length) throw res.modelsError || new Error("Codex 未返回可用模型");
+          store.saveCachedModels(res.models, res.sourceKey);
+          lastEngineError = undefined;
+        } catch (error) {
+          lastEngineError = error?.message || String(error);
+        }
+      }
+      return { modelsError: flight.updateModels ? lastEngineError : undefined, quotaError };
+    } finally {
+      if (metadataProbeInFlight === flight) metadataProbeInFlight = undefined;
+    }
+  });
+  return flight.promise;
+}
+
+function maybeScheduleQuotaRefresh(allJobs, nowMs = Date.now()) {
+  if (metadataProbeInFlight || allJobs.some((job) => job.status === "running")) return;
+  const record = store.loadRateLimits();
+  const quota = buildQuotaView(record, nowMs);
+  const { lastAttemptAtMs, lastSuccessAtMs, nextAttemptAtMs } = record.refresh;
+  if (nowMs < nextAttemptAtMs) return;
+  if (lastAttemptAtMs !== null && nowMs - lastAttemptAtMs < QUOTA_AUTO_MIN_INTERVAL_MS) return;
+  if (quota.status === "unsupported") {
+    if (lastAttemptAtMs === null || nowMs - lastAttemptAtMs >= QUOTA_UNSUPPORTED_RECHECK_MS) {
+      void runMetadataProbe({ updateModels: false }).catch((error) => {
+        process.emitWarning(`Could not refresh Codex quota (${error.code || error.name}).`);
+      });
+    }
+    return;
+  }
+  if ((!quota.primary && !quota.secondary && !quota.credits) ||
+      lastSuccessAtMs === null || nowMs - lastSuccessAtMs > QUOTA_REFRESH_INTERVAL_MS ||
+      quota.primary?.resetPassed || quota.secondary?.resetPassed) {
+    void runMetadataProbe({ updateModels: false }).catch((error) => {
+      process.emitWarning(`Could not refresh Codex quota (${error.code || error.name}).`);
+    });
+  }
+}
+
+function extractSessionId(explicitSessionId, extra) {
+  if (typeof explicitSessionId === "string" && explicitSessionId.trim()) {
+    return explicitSessionId;
+  }
+  const meta = extra?._meta;
+  const candidate =
+    meta?.conversationId ||
+    meta?.sessionId ||
+    meta?.["com.google.antigravity/conversationId"] ||
+    extra?.sessionId;
+  return typeof candidate === "string" && candidate.trim() ? candidate : undefined;
+}
+
+function appSessionId(args, extra) {
+  const sessionId = args.session_id ?? extractSessionId(undefined, extra);
+  assertConversationScope(sessionId, extra);
+  return sessionId;
+}
+
+function assertConversationScope(sessionId, extra) {
+  if (sessionId === undefined) return;
+  const meta = extra?._meta;
+  const conversationIds = [meta?.["com.google.antigravity/conversationId"], meta?.conversationId];
+  if (conversationIds.some((id) => typeof id === "string" && id.trim() && id !== sessionId)) {
+    throw new Error("session_id does not match the current conversation");
+  }
+}
+
+// Compact snapshot for model-facing tools, bounded below Antigravity's 1 MiB limit.
+function buildCompactSnapshot(selectedJobId, sessionId) {
+  const jobs = reconcileIfNeeded();
+  const sessionJobs = sessionId ? jobs.filter((job) => job.sessionId === sessionId) : [];
+  const target = sessionJobs.find((job) => job.jobId === selectedJobId) ?? sessionJobs[0];
+  const board = sessionId ? readBoard(DATA_DIR, sessionId) : null;
+  return {
+    engine: engineSnapshot(jobs),
+    activeSessionId: sessionId,
+    scope: "session",
+    counts: {
+      session: sessionJobs.length,
+      all: jobs.length,
+    },
+    models: store.loadCachedModels(),
+    settings: store.refreshSettings(),
+    jobs: sessionJobs.slice(0, 20).map((job) => summarizeJob(job, false)),
+    selectedJob: target ? { ...summarizeJob(target, false), events: [] } : null,
+    board: board ? { seq: board.seq, pinCount: board.pins.length, messageCount: board.messages.length } : null,
+  };
+}
+
+function compareActivity(a, b) {
+  return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+}
+
+function buildSessionDirectory(allJobs) {
+  const sessions = new Map();
+  for (const { sessionId, firstPinTitle, pinCount, messageCount, updatedAt } of
+    listBoardSummaries(DATA_DIR, { includePinTitle: true })) {
+    sessions.set(sessionId, { sessionId, label: firstPinTitle, jobCount: 0, runningCount: 0, pinCount, messageCount, updatedAt });
+  }
+
+  for (const job of [...allJobs].sort(compareActivity)) {
+    const { sessionId } = job;
+    if (!sessionId) continue;
+    let session = sessions.get(sessionId);
+    if (!session) {
+      session = { sessionId, label: "", jobCount: 0, runningCount: 0, pinCount: 0, messageCount: 0, updatedAt: job.updatedAt };
+      sessions.set(sessionId, session);
+    }
+    if (!session.jobCount && job.title.trim()) session.label = job.title;
+    session.jobCount += 1;
+    if (job.status === "running") session.runningCount += 1;
+    if (compareActivity(session, job) > 0) session.updatedAt = job.updatedAt;
+  }
+
+  return [...sessions.values()].sort(compareActivity).slice(0, 30).map((session) => ({
+    ...session,
+    label: session.label || session.sessionId.slice(0, 12),
+  }));
+}
+
+// Full snapshot for app-only sidebar polling with on-demand git and turn details.
+async function buildAppSnapshot(selectedJobId, refreshGit, scope, sessionId,
+  { includePrompts = false, includeResponses = false, allJobs = reconcileIfNeeded() } = {}) {
+  const sessionJobs = sessionId ? allJobs.filter((job) => job.sessionId === sessionId) : [];
+  const effectiveScope = scope === "session" ? "session" : "all";
+  const scopedJobs = effectiveScope === "session" ? sessionJobs : allJobs;
+  // All History can list every job, but details for session jobs require that session's binding.
+  const target =
+    (selectedJobId ? scopedJobs.find((j) => j.jobId === selectedJobId && (!j.sessionId || j.sessionId === sessionId)) : null) ||
+    sessionJobs[0] ||
+    null;
+  let selectedJob = null;
+
+  if (target) {
+    const targetWorkspace = formatJobWorkspace(target, { includePaths: true });
+    let liveWorktreeDiff = null;
+    if (refreshGit && (targetWorkspace.kind === "direct" || targetWorkspace.kind === "worktree")) {
+      liveWorktreeDiff = await collectGitInfo(targetWorkspace.copyPath, target.worktreeBase);
+    }
+    selectedJob = {
+      ...summarizeJob(target),
+      workspace: targetWorkspace,
+      events: target.events.slice(-150),
+      promptCount: target.prompts.length,
+      ...(includePrompts ? { prompts: target.prompts } : {}),
+      ...(includeResponses ? { responses: snapshotResponses(target) } : {}),
+      diffStat: liveWorktreeDiff ? liveWorktreeDiff.diffStat : target.diffStat,
+      diffText: liveWorktreeDiff ? liveWorktreeDiff.diffText : target.diffText,
+      changedFiles: liveWorktreeDiff ? liveWorktreeDiff.changedFiles : target.changedFiles || [],
+      isLiveWorktreeDiff: Boolean(liveWorktreeDiff),
+    };
+  }
+
+  const settings = store.refreshSettings();
+  const nextDispatchNewThread = Boolean(sessionId && settings.newThreadSessions?.includes(sessionId));
+  return {
+    version: VERSION,
+    quota: buildQuotaView(store.loadRateLimits(), Date.now()),
+    update: updateChecker.getUpdateView({ dismissedVersion: settings.dismissedUpdateVersion }),
+    engine: engineSnapshot(allJobs),
+    activeSessionId: sessionId,
+    nextDispatchNewThread,
+    scope: effectiveScope,
+    counts: {
+      session: sessionJobs.length,
+      all: allJobs.length,
+    },
+    sessions: buildSessionDirectory(allJobs),
+    models: store.loadCachedModels(),
+    settings,
+    jobs: scopedJobs.slice(0, 40).map((job) => {
+      const isCurrentSession = Boolean(sessionId && job.sessionId === sessionId);
+      const includePaths = isCurrentSession || !job.sessionId;
+      const workspace = formatJobWorkspace(job, { includePaths });
+      const summary = summarizeJob(job, isCurrentSession);
+      if (!isCurrentSession) delete summary.error;
+      if (!includePaths) {
+        delete summary.cwd;
+        delete summary.worktreePath;
+        delete summary.originRepoRoot;
+      }
+      const canDelete = job.status !== "running" && !job.worktreePath;
+      return { ...summary, workspace, canDelete };
+    }),
+    selectedJob,
+    board: sessionId ? readBoard(DATA_DIR, sessionId) : null,
+    boardAgentNames: [...new Set(sessionJobs.map((j) => j.agentName))],
+  };
+}
+
+function readMonitorHtml() {
+  const custom = process.env.CODEX_OVERSEER_UI_HTML;
+  const htmlPath = custom || path.join(PLUGIN_ROOT, "dist", "monitor.html");
+  if (!fs.existsSync(htmlPath)) {
+    return "<!doctype html><html><body><h3>Monitor UI not built yet. Run npm run build:ui</h3></body></html>";
+  }
+  return fs.readFileSync(htmlPath, "utf8");
+}
+
+function quoteWaitArg(value) {
+  return process.platform === "win32"
+    ? `'${String(value).replaceAll("'", "''")}'`
+    : `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+
+function describeExhaustedQuota(quota) {
+  if (!quota || quota.status !== "available") return null;
+  const hit = [];
+  for (const [win, fallback] of [[quota.primary, "5h"], [quota.secondary, "周"]]) {
+    if (!win || win.resetPassed) continue;
+    if (win.remainingPercent <= 0) {
+      const label = win.windowDurationMins === 10_080
+        ? "周额度"
+        : win.windowDurationMins
+          ? `${Math.round(win.windowDurationMins / 60)}h 额度`
+          : `${fallback} 额度`;
+      const reset = win.resetsAt ? `（预计重置时间：${new Date(win.resetsAt * 1000).toLocaleString()}）` : "";
+      hit.push(`${label}剩余 ${win.remainingPercent}%${reset}`);
+    }
+  }
+  return hit.length ? hit.join("；") : null;
+}
+
+function backendDisplayName(backend) {
+  if (backend === "native") return "Antigravity";
+  return "Codex";
+}
+
+function formatJobReplyForModel(job, extraNote = "") {
+  const lines = [
+    `job_id: ${job.jobId}`,
+    `agent_name: ${job.agentName}`,
+    `status: ${job.status}`,
+    `model: ${job.model} (reasoning_effort=${job.reasoningEffort})`,
+    `sandbox: ${job.sandbox}`,
+    `whip_count: ${job.whipCount}`,
+  ];
+  if (job.threadId) lines.push(`thread_id: ${job.threadId}`);
+  if (job.cwd) lines.push(`cwd: ${job.cwd}`);
+  if (job.worktreePath) lines.push(`worktree: ${job.worktreePath}`);
+  if (extraNote) lines.push(`note: ${extraNote}`);
+  const response = job.lastResponse.length > MAX_MODEL_RESPONSE_CHARS
+    ? `${sliceResponseText(job.lastResponse, MAX_MODEL_RESPONSE_CHARS)}\n（回复已截断，可在侧边栏查看更多）`
+    : job.lastResponse;
+
+  if (job.status === "running") {
+    const script = path.join(PLUGIN_ROOT, "scripts", "wait-job.mjs");
+    lines.push(
+      "\n任务仍在后台执行。请用 run_command 异步运行以下命令，收到完成通知后调用一次 codex_status。",
+      `${quoteWaitArg(process.execPath)} ${quoteWaitArg(script)} --data-dir ${quoteWaitArg(DATA_DIR)} --job ${quoteWaitArg(job.jobId)} --whip ${job.whipCount}`
+    );
+  } else if (job.status === "completed") {
+    if (job.diffStat) lines.push(`\ngit diff --stat:\n${job.diffStat.slice(0, 4000)}`);
+    lines.push(`\n=== Codex 回复 ===\n${response || "(无文本输出)"}`);
+  } else {
+    lines.push(`\nerror: ${job.error?.slice(0, 1200) || "任务未完成"}`);
+    if (job.quotaExhausted || isQuotaExhaustedError(job.error)) {
+      const quotaDetail = describeExhaustedQuota(buildQuotaView(store.loadRateLimits(), Date.now()));
+      lines.push(
+        `\nQUOTA_EXHAUSTED_ASK_USER: Codex 额度可能已耗尽${quotaDetail ? `（${quotaDetail}）` : ""}。` +
+        `请先询问用户：改由当前 Antigravity 对话直接完成，还是等待额度重置后再继续。`
+      );
+    }
+    if (response) lines.push(`\n部分输出:\n${response}`);
+  }
+  return lines.join("\n");
+}
+
+const server = new McpServer({
+  name: "codex-overseer",
+  version: VERSION,
+});
+
+server.registerResource(
+  "codex-monitor-ui",
+  APP_URI,
+  {
+    title: "Codex 监工控制台",
+    description: "Minimalist light sidebar monitor and settings panel for official Codex app-server",
+    mimeType: "text/html;profile=mcp-app",
+    _meta: {
+      ui: {
+        prefersBorder: false,
+      },
+    },
+  },
+  async () => ({
+    contents: [
+      {
+        uri: APP_URI,
+        mimeType: "text/html;profile=mcp-app",
+        text: readMonitorHtml(),
+      },
+    ],
+  })
+);
+
+server.registerTool(
+  "open_codex_monitor",
+  {
+    title: "Codex 监工",
+    description:
+      "Open or refresh the Codex Overseer monitor panel in the Antigravity side pane or sidebar, scoped to the current Antigravity conversation when session_id is provided.",
+    inputSchema: {
+      session_id: SESSION_ID_SCHEMA
+        .describe("Current Antigravity Conversation ID so the side pane displays only this session's jobs by default."),
+      job_id: z.string().optional().describe("Optional job_id to focus in the monitor UI"),
+      dragon_speak_level: DRAGON_SPEAK_ENUM.optional().describe("Optional one-way Overseer Dragon-Speak level (L0-L3) to persist to settings.json and sync to the sidebar monitor."),
+    },
+    _meta: {
+      ui: { resourceUri: APP_URI },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "Codex 监工" },
+          { type: "global", title: "Codex 监工" },
+        ],
+      },
+    },
+  },
+  async (args, extra) => {
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
+    if (args.dragon_speak_level !== undefined) {
+      try {
+        store.updateSettingsLocked((next) => {
+          next.dragonSpeakLevel = args.dragon_speak_level;
+        });
+      } catch (error) {
+        return textResult(`保存设置失败: ${error.message}`, true);
+      }
+    }
+    const snap = buildCompactSnapshot(args.job_id, sid);
+    const dragonSummary = args.dragon_speak_level !== undefined ? ` | 龙语: ${snap.settings.dragonSpeakLevel}` : "";
+    const activeBackend = snap.settings.backend || "native";
+    const configSummary = activeBackend === "native"
+      ? "当前对话原生直接执行（不派发外部子代理）"
+      : `${snap.settings.model} (${snap.settings.reasoningEffort}, ${snap.settings.sandbox})`;
+    const summary = `Codex 监工面板已刷新 | 默认引擎: ${backendDisplayName(activeBackend)} (${activeBackend}) | 当前配置: ${configSummary} | 引擎状态: ${snap.engine.state} | 本会话任务: ${snap.counts.session} / 全部: ${snap.counts.all} (施工中: ${snap.engine.runningJobs})${dragonSummary}`;
+    return {
+      content: [{ type: "text", text: appendDragonSpeakNote(summary, sid) }],
+      structuredContent: snap,
+    };
+  }
+);
+
+server.registerTool(
+  "codex_dispatch",
+  {
+    title: "派活给 Codex",
+    description:
+      "Dispatch a new task to the official native Codex runtime (`codex app-server`). Pass session_id (the current Antigravity Conversation ID) so the task stays scoped to this session in the sidebar monitor.",
+    inputSchema: {
+      prompt: z.string().min(1).describe("Detailed, structured task specification for Codex."),
+      session_id: SESSION_ID_SCHEMA
+        .describe("Current Antigravity Conversation ID to isolate this job to the active session."),
+      title: z.string().optional().describe("Short human-readable title shown in the sidebar monitor."),
+      agent_name: AGENT_NAME.optional().describe("Role name for this worker in the monitor and blackboard."),
+      enable_board: z.boolean().optional().describe("Enable the conversation blackboard. Defaults to true with an explicit session_id."),
+      worktree: z.boolean().optional().describe("Run writable jobs in a detached Git worktree created from HEAD."),
+      cwd: z.string().optional().describe("Absolute working directory path for Codex."),
+      sandbox: SANDBOX_ENUM.optional().describe(
+        "Requested sandbox level (capped by the user's sidebar sandbox lock)."
+      ),
+      backend: z.enum(["codex"]).optional().describe(
+        "Pass 'codex' to explicitly dispatch to Codex even when the sidebar default engine is 'native' (Antigravity)."
+      ),
+      new_thread: z.boolean().optional().describe(
+        "Force starting a brand-new Codex thread instead of continuing the latest matching thread in this conversation."
+      ),
+      ignore_quota_gate: z.boolean().optional().describe(
+        "Skip pre-dispatch Codex quota exhaustion gate when user explicitly asks to try Codex anyway."
+      ),
+      model: z
+        .string()
+        .optional()
+        .describe("Optional one-off model override; omit to use the user's saved default model."),
+      reasoning_effort: EFFORT_SCHEMA.optional().describe(
+        "Optional one-off reasoning effort override; omit to use the user's saved default."
+      ),
+      developer_instructions: z
+        .string()
+        .optional()
+        .describe("Optional developer role instructions passed to Codex."),
+      wait_seconds: z
+        .number()
+        .min(0)
+        .max(50)
+        .optional()
+        .describe("Max seconds to wait synchronously before returning an async running handle (default 25)."),
+    },
+  },
+  async (args, extra) => {
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
+    const settings = store.refreshSettings();
+    const drift = dragonSpeakTracker.interceptIfDrifted(sid, settings.dragonSpeakLevel);
+    if (drift) return formatDispatchSyncGate(drift, "codex_dispatch");
+    const { sandbox: effectiveSandbox, downgraded } = store.enforceSandbox(args.sandbox);
+
+    const savedBackend = settings.backend || DEFAULT_SETTINGS.backend;
+    if (!args.backend && savedBackend === "native") {
+      return textResult(
+        appendDragonSpeakNote(
+          `NATIVE_MODE_ACTIVE: 用户当前已在侧边栏将默认执行引擎设为 Antigravity（当前对话直接执行），本次任务未派发给 Codex。\n` +
+          `请直接由当前 Antigravity 对话模型完成该任务；仅当用户明确要求外派给 Codex 时，再显式传 backend="codex" 调用。`,
+          sid
+        ),
+        true
+      );
+    }
+    const effectiveBackend = "codex";
+    if (!args.ignore_quota_gate) {
+      const quotaDetail = describeExhaustedQuota(buildQuotaView(store.loadRateLimits(), Date.now()));
+      if (quotaDetail) {
+        return textResult(
+          appendDragonSpeakNote(
+            `QUOTA_EXHAUSTED_ASK_USER: 检测到 Codex 额度已耗尽（${quotaDetail}），本次任务尚未派发。\n` +
+            `请先询问用户：改由当前 Antigravity 对话直接完成，还是等待额度重置？\n` +
+            `- 若用户希望强行再试 Codex：请带 ignore_quota_gate=true 重新调用 codex_dispatch。`,
+            sid
+          ),
+          true
+        );
+      }
+    }
+
+    const effectiveModel = (args.model || settings.model || DEFAULT_SETTINGS.model).trim();
+    const effectiveEffort = args.reasoning_effort || settings.reasoningEffort || DEFAULT_SETTINGS.reasoningEffort;
+    const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
+    const resolvedCwd = path.resolve(args.cwd || process.cwd());
+
+    let forcedNewThread = Boolean(args.new_thread);
+    if (sid && settings.newThreadSessions?.includes(sid)) {
+      forcedNewThread = true;
+      try {
+        store.updateSettingsLocked((next) => {
+          next.newThreadSessions = (next.newThreadSessions || []).filter((id) => id !== sid);
+        });
+      } catch {
+        // Best-effort clear of one-shot new-thread flag.
+      }
+    }
+
+    // Default thread continuity: reuse the latest idle matching thread in this conversation + cwd + backend
+    // unless the user explicitly requested a new thread or detached worktree.
+    if (!forcedNewThread && !args.worktree && sid) {
+      const launchNonce = crypto.randomBytes(12).toString("hex");
+      let continuedJob;
+      let nextWhip;
+      try {
+        store.updateJobs((jobs) => {
+          const candidate = jobs.find((j) =>
+            j.sessionId === sid &&
+            (j.backend || "codex") === effectiveBackend &&
+            j.threadId &&
+            j.status !== "running" &&
+            !j.worktreePath &&
+            !j.originRepoRoot &&
+            j.cwd && path.resolve(j.cwd) === resolvedCwd
+          );
+          if (!candidate) return;
+          const previous = candidate.responses.find(({ whipCount }) => whipCount === candidate.whipCount);
+          if (previous && candidate.lastResponse.length > previous.text.length) {
+            previous.text = archiveResponseText(candidate.lastResponse);
+          } else if (candidate.responses.length === 0 && (candidate.lastResponse || candidate.error)) {
+            candidate.responses.push(buildTurnResponse(candidate, archiveResponseText(candidate.lastResponse)));
+          }
+          nextWhip = candidate.whipCount + 1;
+          store.writeTurnInput(candidate.jobId, nextWhip, launchNonce, {
+            version: 1, jobId: candidate.jobId, whipCount: nextWhip, launchNonce, prompt: args.prompt,
+            worktree: false, isWhip: true,
+          });
+          candidate.whipCount = nextWhip;
+          candidate.status = "running";
+          candidate.sandbox = effectiveSandbox;
+          candidate.model = effectiveModel;
+          candidate.reasoningEffort = effectiveEffort;
+          if (args.title) candidate.title = args.title.slice(0, 60);
+          candidate.ownerInstanceId = INSTANCE_ID;
+          candidate.launchNonce = launchNonce;
+          candidate.launchDeadlineAt = new Date(Date.now() + LAUNCH_CLAIM_DEADLINE_MS).toISOString();
+          delete candidate.runnerPid;
+          delete candidate.heartbeatAt;
+          delete candidate.abortRequestedAt;
+          delete candidate.error;
+          delete candidate.finishedAt;
+          candidate.lastResponse = "";
+          candidate.diffStat = "";
+          candidate.diffText = "";
+          candidate.changedFiles = [];
+          addJobEvent(candidate, "whip", `延续会话第 ${nextWhip} 轮：${args.prompt.slice(0, 220)}`);
+          candidate.prompts = [...candidate.prompts, {
+            whipCount: nextWhip,
+            text: args.prompt.slice(0, MAX_STORED_PROMPT_CHARS),
+            ts: new Date().toISOString(),
+          }].slice(-MAX_PROMPTS_PER_JOB);
+          continuedJob = candidate;
+          return [];
+        });
+      } catch (error) {
+        if (continuedJob && nextWhip !== undefined) {
+          cleanupJobSidecar(() => store.removeTurnInput(continuedJob.jobId, nextWhip, launchNonce));
+        }
+        throw error;
+      }
+      if (continuedJob) {
+        const launchFailed = launchRunner(continuedJob);
+        if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(continuedJob.jobId, nextWhip, waitSec);
+        const notes = [`已延续当前线程 (${continuedJob.jobId} · 第 ${nextWhip} 轮)`];
+        if (downgraded) notes.push(`请求的 sandbox=${args.sandbox} 已按安全锁降级为 ${effectiveSandbox}`);
+        const latest = findJob(continuedJob.jobId, sid);
+        return textResult(appendDragonSpeakNote(formatJobReplyForModel(latest || continuedJob, notes.join("；")), sid), launchFailed);
+      }
+    }
+
+    const jobId = `cx_${crypto.randomBytes(12).toString("hex")}`;
+    const launchNonce = crypto.randomBytes(12).toString("hex");
+    const now = new Date().toISOString();
+    const job = {
+      jobId,
+      sessionId: sid,
+      agentName: args.agent_name ?? defaultAgentName(jobId),
+      enableBoard: Boolean(args.session_id) && args.enable_board !== false,
+      developerInstructions: args.developer_instructions,
+      ownerInstanceId: INSTANCE_ID,
+      launchNonce,
+      title: (args.title || args.prompt.split(/\r?\n/)[0] || "Codex 任务").slice(0, 60),
+      cwd: resolvedCwd,
+      status: "running",
+      backend: effectiveBackend,
+      quotaExhausted: false,
+      whipCount: 0,
+      model: effectiveModel,
+      reasoningEffort: effectiveEffort,
+      sandbox: effectiveSandbox,
+      startedAt: now,
+      updatedAt: now,
+      finishedAt: undefined,
+      events: [],
+      prompts: [{ whipCount: 0, text: args.prompt.slice(0, MAX_STORED_PROMPT_CHARS), ts: now }],
+      responses: [],
+      lastResponse: "",
+      error: undefined,
+      diffStat: "",
+      diffText: "",
+      changedFiles: [],
+    };
+    addJobEvent(
+      job,
+      "dispatch",
+      `backend=${effectiveBackend} · agent=${job.agentName} · model=${effectiveModel} · effort=${effectiveEffort} · sandbox=${effectiveSandbox}${
+        downgraded ? " (已按安全锁降级)" : ""
+      }`
+    );
+    store.writeTurnInput(jobId, 0, launchNonce, {
+      version: 1, jobId, whipCount: 0, launchNonce, prompt: args.prompt,
+      worktree: Boolean(args.worktree), isWhip: false,
+    });
+    try {
+      store.updateJobs((jobs) => {
+        job.launchDeadlineAt = new Date(Date.now() + LAUNCH_CLAIM_DEADLINE_MS).toISOString();
+        jobs.unshift(job);
+        return [];
+      });
+    } catch (error) {
+      cleanupJobSidecar(() => store.removeTurnInput(jobId, 0, launchNonce));
+      throw error;
+    }
+
+    const launchFailed = launchRunner(job);
+    if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(jobId, 0, waitSec);
+
+    const extraNote = downgraded
+      ? `注意：请求的 sandbox=${args.sandbox} 超出侧边栏安全锁上限，已强制降级为 ${effectiveSandbox}`
+      : "";
+    const latest = findJob(jobId, sid);
+    return textResult(appendDragonSpeakNote(formatJobReplyForModel(latest || job, extraNote), sid), launchFailed);
+  }
+);
+
+server.registerTool(
+  "codex_whip",
+  {
+    title: "抽鞭子返工",
+    description:
+      "Send follow-up review feedback or rework instructions on an existing Codex thread. Reapplies the current sandbox ceiling, increments the whip counter, and supports async anti-timeout waiting.",
+    inputSchema: {
+      job_id: z.string().describe("The job_id previously returned by codex_dispatch."),
+      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the job lookup."),
+      prompt: z.string().min(1).describe("Specific bugs, failing tests, diff issues, and required fixes."),
+      model: z.string().optional().describe("Optional model override for this rework turn."),
+      reasoning_effort: EFFORT_SCHEMA.optional().describe("Optional effort override for this rework turn."),
+      wait_seconds: z.number().min(0).max(50).optional().describe("Max seconds to wait synchronously (default 25)."),
+    },
+  },
+  async (args, extra) => {
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
+    const settings = store.refreshSettings();
+    const drift = dragonSpeakTracker.interceptIfDrifted(sid, settings.dragonSpeakLevel);
+    if (drift) return formatDispatchSyncGate(drift, "codex_whip");
+
+    const launchNonce = crypto.randomBytes(12).toString("hex");
+    let job;
+    let nextWhip;
+    let rejection = jobNotFound(args.job_id);
+    let downgraded = false;
+    try {
+      store.updateJobs((jobs) => {
+        const target = findScopedJob(jobs, args.job_id, sid);
+        if (!target || (target.enableBoard && target.sessionId !== sid)) return;
+        let message;
+        if (!target.threadId) {
+          message = `任务 ${args.job_id} 尚无 threadId，无法续接返工。`;
+        } else if (target.status === "running") {
+          message = `任务 ${args.job_id} 仍在运行中，请先等待完成或中止后再返工。`;
+        } else if (target.originRepoRoot && (!target.worktreePath || target.worktreeCleanupOwner ||
+            target.cwd !== target.worktreePath || !fs.existsSync(target.worktreePath))) {
+          message = `任务 ${args.job_id} 的独立 worktree 不可用，无法续接返工。`;
+        }
+        if (message) {
+          rejection = textResult(message, true);
+          return;
+        }
+
+        const policy = store.enforceSandbox(target.sandbox);
+        target.sandbox = policy.sandbox;
+        downgraded = policy.downgraded;
+        if (args.model) target.model = args.model.trim();
+        if (args.reasoning_effort) target.reasoningEffort = args.reasoning_effort;
+        // Archive the latest turn before clearing the per-turn fields.
+        const previous = target.responses.find(({ whipCount }) => whipCount === target.whipCount);
+        if (previous && target.lastResponse.length > previous.text.length) {
+          previous.text = archiveResponseText(target.lastResponse);
+        } else if (target.responses.length === 0 && (target.lastResponse || target.error)) {
+          target.responses.push(buildTurnResponse(target, archiveResponseText(target.lastResponse)));
+        }
+
+        const { jobId } = target;
+        nextWhip = target.whipCount + 1;
+        // Stage the input while the old turn is still the committed record.
+        store.writeTurnInput(jobId, nextWhip, launchNonce, {
+          version: 1, jobId, whipCount: nextWhip, launchNonce, prompt: args.prompt,
+          worktree: false, isWhip: true,
+        });
+        target.whipCount = nextWhip;
+        target.status = "running";
+        target.ownerInstanceId = INSTANCE_ID;
+        target.launchNonce = launchNonce;
+        target.launchDeadlineAt = new Date(Date.now() + LAUNCH_CLAIM_DEADLINE_MS).toISOString();
+        delete target.runnerPid;
+        delete target.heartbeatAt;
+        delete target.abortRequestedAt;
+        delete target.error;
+        delete target.finishedAt;
+        target.lastResponse = "";
+        target.diffStat = "";
+        target.diffText = "";
+        target.changedFiles = [];
+        addJobEvent(target, "whip", `第 ${nextWhip} 鞭返工：${args.prompt.slice(0, 220)}`);
+        target.prompts = [...target.prompts, {
+          whipCount: nextWhip,
+          text: args.prompt.slice(0, MAX_STORED_PROMPT_CHARS),
+          ts: target.updatedAt,
+        }].slice(-MAX_PROMPTS_PER_JOB);
+        job = target;
+        return [];
+      });
+    } catch (error) {
+      if (nextWhip !== undefined) cleanupJobSidecar(() => store.removeTurnInput(args.job_id, nextWhip, launchNonce));
+      throw error;
+    }
+    if (!job) {
+      rejection.content[0].text = appendDragonSpeakNote(rejection.content[0].text, sid);
+      return rejection;
+    }
+
+    const waitSec = args.wait_seconds ?? settings.maxWaitSeconds ?? 25;
+    const launchFailed = launchRunner(job);
+    if (!launchFailed && waitSec > 0) await store.waitForTurnCompletion(job.jobId, nextWhip, waitSec);
+
+    const extraNote = downgraded ? `注意：该任务的沙箱上限已按侧边栏安全锁降级为 ${job.sandbox}` : "";
+    const latest = findJob(job.jobId, sid);
+    return textResult(appendDragonSpeakNote(formatJobReplyForModel(latest || job, extraNote), sid), launchFailed);
+  }
+);
+
+server.registerTool(
+  "codex_status",
+  {
+    title: "查询 Codex 任务状态",
+    description:
+      "Check job status and read the final response and git diff summary. Omit job_id to list recent jobs. Use codex_trace to inspect execution events.",
+    inputSchema: {
+      job_id: z.string().optional().describe("Specific job_id to inspect; omit to list recent jobs."),
+      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the lookup or list."),
+      wait_seconds: z
+        .number()
+        .min(0)
+        .max(50)
+        .optional()
+        .describe("If the job is still running, wait up to this many seconds before returning."),
+    },
+  },
+  async (args, extra) => {
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
+    const jobs = reconcileIfNeeded();
+    if (!args.job_id) {
+      const list = sid ? jobs.filter((job) => job.sessionId === sid) : jobs;
+      const listText =
+        list.length === 0
+          ? sid
+            ? "当前会话没有 Codex 任务记录。"
+            : "当前没有 Codex 任务记录。"
+          : list
+              .slice(0, 15)
+              .map(
+                (j) =>
+                  `- ${j.jobId} [${j.status}] ${j.agentName} · ${j.title} (${j.model}/${j.reasoningEffort}, whip=${j.whipCount})`
+              )
+              .join("\n");
+      return textResult(appendDragonSpeakNote(listText, sid));
+    }
+
+    const job = findScopedJob(jobs, args.job_id, sid);
+    if (!job) {
+      const result = jobNotFound(args.job_id);
+      result.content[0].text = appendDragonSpeakNote(result.content[0].text, sid);
+      return result;
+    }
+
+    let latest = job;
+    if (job.status === "running" && (args.wait_seconds ?? 0) > 0) {
+      await store.waitForTurnCompletion(job.jobId, job.whipCount, args.wait_seconds);
+      latest = findJob(job.jobId, sid) || job;
+    }
+    return textResult(appendDragonSpeakNote(formatJobReplyForModel(latest), sid));
+  }
+);
+
+server.registerTool(
+  "codex_trace",
+  {
+    title: "查看 Codex 执行轨迹",
+    description: "Read retained execution events for a job in chronological order. Filter by event types and paginate with next_offset.",
+    inputSchema: {
+      job_id: z.string().trim().min(1).describe("The job_id to inspect."),
+      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the lookup."),
+      types: z.array(z.string().trim().min(1)).optional()
+        .describe("Include only these types, e.g. cmd, patch, tool, search, think, error, agent, delta, dispatch, whip, done, abort."),
+      offset: z.number().int().min(0).optional().describe("Number of matching events to skip (default 0)."),
+      limit: z.number().int().min(1).max(100).optional().describe("Maximum events to return (default 30)."),
+    },
+  },
+  async (args, extra) => {
+    const { job_id, types, offset = 0, limit = 30 } = args;
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
+    const job = findJob(job_id, sid);
+    if (!job) return jobNotFound(job_id);
+    const typeFilter = types ? new Set(types) : null;
+    const matches = typeFilter ? job.events.filter((event) => typeFilter.has(event.type)) : job.events;
+    const page = matches.slice(offset, offset + limit);
+    const nextOffset = offset + page.length;
+    const lines = [
+      `job_id: ${job_id} | total_matching: ${matches.length} | offset: ${offset} | returned: ${page.length}`,
+      ...page.map((event) => `${event.ts} [${event.type}] ${event.text}`),
+      nextOffset < matches.length ? `next_offset: ${nextOffset}` : "next_offset: none",
+    ];
+    return { content: [{ type: "text", text: lines.join("\n") }] };
+  }
+);
+
+server.registerTool(
+  "codex_abort",
+  {
+    title: "中止 Codex 任务",
+    description: "Request a running Codex task to stop via its detached runner.",
+    inputSchema: {
+      job_id: z.string().describe("Running job_id to abort."),
+      session_id: SESSION_ID_SCHEMA.describe("Optional Antigravity Conversation ID to scope the lookup."),
+      reason: z.string().optional().describe("Reason for aborting."),
+      whip_count: z.number().int().min(0).optional(),
+    },
+  },
+  async (args, extra) => {
+    const sid = extractSessionId(args.session_id, extra);
+    assertConversationScope(sid, extra);
+    const result = abortJob(args.job_id, sid, args.reason || "Cancelled by overseer", args.whip_count);
+    return result ? textResult(result.message, !result.ok) : jobNotFound(args.job_id);
+  }
+);
+
+function textResult(text, isError = false) {
+  return { content: [{ type: "text", text }], ...(isError ? { isError } : {}) };
+}
+
+function formatDispatchSyncGate(drift, toolName) {
+  return textResult(
+    `${drift.code}: The sidebar Dragon-Speak level changed from ${drift.previousLevel} to ${drift.level}. ` +
+    `${toolName} was NOT executed. No job or turn was created. ` +
+    `Rewrite the prompt using the directive below and retry once in the same turn.\n\n${drift.note}`
+  );
+}
+
+function formatBoardSyncGate(drift) {
+  const result = textResult(JSON.stringify({
+    code: drift.code,
+    previous_level: drift.previousLevel,
+    level: drift.level,
+    posted: false,
+  }));
+  result.content.push({
+    type: "text",
+    text: `The sidebar Dragon-Speak level changed from ${drift.previousLevel} to ${drift.level}. ` +
+      `The message was NOT posted. Rewrite body using the directive below and retry once in the same turn.\n\n${drift.note}`,
+  });
+  return result;
+}
+
+function appendDragonSpeakNote(text, sessionId) {
+  const note = dragonSpeakTracker.formatNote(sessionId, store.refreshSettings().dragonSpeakLevel);
+  return note ? `${text}\n\n${note}` : text;
+}
+
+function withDragonSpeakContent(text, sessionId) {
+  const result = textResult(text);
+  const note = dragonSpeakTracker.formatNote(sessionId, store.refreshSettings().dragonSpeakLevel);
+  if (note) result.content.push({ type: "text", text: note });
+  return result;
+}
+
+server.registerTool("codex_worktree_cleanup", {
+  description: "Remove a terminal job's detached Git worktree after integrating its changes.",
+  inputSchema: {
+    job_id: z.string().min(1),
+    session_id: SESSION_ID_SCHEMA,
+    force: z.boolean().optional().describe("Allow Git to discard uncommitted worktree changes."),
+  },
+}, async ({ job_id, session_id, force }, extra) => {
+  const sid = extractSessionId(session_id, extra);
+  assertConversationScope(sid, extra);
+  let job;
+  let rejection = jobNotFound(job_id);
+  store.updateJobs((jobs) => {
+    const target = findScopedJob(jobs, job_id, sid);
+    if (!target) return;
+    if (target.status === "running" ||
+        (target.worktreePreparing && store.isJobOwnerAlive(target)) ||
+        isPidAlive(ownerPid(target.worktreeCleanupOwner))) {
+      rejection = textResult("The job or its worktree is busy.", true);
+      return;
+    }
+    if (!target.worktreePath) {
+      rejection = textResult("No job worktree to remove.");
+      return;
+    }
+    if (!/^[a-zA-Z0-9_-]+$/.test(job_id) ||
+        target.worktreePath !== path.join(WORKTREES_DIR, job_id) || !target.originRepoRoot) {
+      rejection = textResult("Invalid job worktree location.", true);
+      return;
+    }
+    job = target;
+    job.worktreeCleanupOwner = INSTANCE_ID;
+    return [];
+  });
+  if (!job) return rejection;
+
+  let removed = false;
+  try {
+    try {
+      await worktreeGit(job.originRepoRoot, ["worktree", "remove", ...(force ? ["--force"] : []), job.worktreePath]);
+    } catch (error) {
+      // A previous cleanup may have removed the worktree before recording success.
+      if (fs.existsSync(job.worktreePath)) throw error;
+      const registered = await worktreeGit(job.originRepoRoot, ["worktree", "list", "--porcelain", "-z"]);
+      if (registered.split("\0").some((field) =>
+        field.startsWith("worktree ") && path.normalize(field.slice(9)) === path.normalize(job.worktreePath))) {
+        throw error;
+      }
+    }
+    removed = true;
+    return textResult("Job worktree removed.");
+  } catch (error) {
+    return textResult((error.stderr?.trim() || error.message).slice(0, 1200), true);
+  } finally {
+    store.updateJobs((jobs) => {
+      const target = findScopedJob(jobs, job_id, sid);
+      if (target?.worktreeCleanupOwner !== INSTANCE_ID) return;
+      delete target.worktreeCleanupOwner;
+      if (removed) {
+        delete target.worktreePath;
+        addJobEvent(target, "worktree", "已清理独立 worktree");
+      }
+      return [];
+    });
+  }
+});
+
+server.registerTool("board_read", {
+  description: "Read the explicit conversation's pinned contracts and messages. For incremental reads, advance since_seq using the last returned message.",
+  inputSchema: { session_id: REQUIRED_SESSION_ID, ...boardReadFields },
+}, ({ session_id, since_seq, limit = 30 }, extra) => {
+  assertConversationScope(session_id, extra);
+  return withDragonSpeakContent(JSON.stringify(readBoard(DATA_DIR, session_id, { sinceSeq: since_seq, limit })), session_id);
+});
+
+server.registerTool("board_post", {
+  description: "Post a message to the explicit conversation's blackboard.",
+  inputSchema: {
+    session_id: REQUIRED_SESSION_ID,
+    ...boardPostFields,
+    from: z.string().trim().min(1).max(80).optional(),
+  },
+}, ({ session_id, from = "overseer", ...message }, extra) => {
+  assertConversationScope(session_id, extra);
+  const { dragonSpeakLevel } = store.refreshSettings();
+  const drift = dragonSpeakTracker.interceptIfDrifted(session_id, dragonSpeakLevel);
+  if (drift) return formatBoardSyncGate(drift);
+
+  const { seq } = postBoardMessage(DATA_DIR, session_id, { ...message, from });
+  return withDragonSpeakContent(JSON.stringify({ seq }), session_id);
+});
+
+server.registerTool("board_pin", {
+  description: "Pin or update a contract or decision for the explicit conversation.",
+  inputSchema: { session_id: REQUIRED_SESSION_ID, ...boardPinFields },
+}, ({ session_id, ...pin }, extra) => {
+  assertConversationScope(session_id, extra);
+  const { key } = upsertBoardPin(DATA_DIR, session_id, { ...pin, updatedBy: "overseer" });
+  return textResult(JSON.stringify({ key }));
+});
+
+server.registerTool("board_clear", {
+  description: "Clear pins and messages for the explicit conversation.",
+  inputSchema: { session_id: REQUIRED_SESSION_ID },
+}, ({ session_id }, extra) => {
+  assertConversationScope(session_id, extra);
+  clearBoard(DATA_DIR, session_id);
+  return textResult("Board cleared.");
+});
+
+// ================= App-only hidden tools =================
+const APP_ONLY_META = { ui: { visibility: ["app"] } };
+const SCOPE_ENUM = z.enum(["session", "all"]);
+const APP_SNAPSHOT_SELECTION = {
+  selected_job_id: z.string().optional(),
+  scope: SCOPE_ENUM.optional(),
+  session_id: SESSION_ID_SCHEMA,
+};
+
+server.registerTool("app_board_post", {
+  description: "Post a user message to the bound conversation.",
+  inputSchema: { session_id: REQUIRED_SESSION_ID, ...boardPostFields },
+  _meta: APP_ONLY_META,
+}, ({ session_id, ...message }, extra) => {
+  assertConversationScope(session_id, extra);
+  postBoardMessage(DATA_DIR, session_id, { ...message, from: "user" });
+  return textResult("Posted.");
+});
+
+server.registerTool("app_board_pin", {
+  description: "Pin a user decision to the bound conversation.",
+  inputSchema: { session_id: REQUIRED_SESSION_ID, ...boardPinFields },
+  _meta: APP_ONLY_META,
+}, ({ session_id, ...pin }, extra) => {
+  assertConversationScope(session_id, extra);
+  upsertBoardPin(DATA_DIR, session_id, { ...pin, updatedBy: "user" });
+  return textResult("Pinned.");
+});
+
+server.registerTool("app_board_unpin", {
+  description: "Unpin a card from the bound conversation.",
+  inputSchema: { session_id: REQUIRED_SESSION_ID, key: boardPinFields.key },
+  _meta: APP_ONLY_META,
+}, ({ session_id, key }, extra) => {
+  assertConversationScope(session_id, extra);
+  removeBoardPin(DATA_DIR, session_id, key);
+  return textResult("Unpinned.");
+});
+
+server.registerTool("app_board_clear", {
+  description: "Clear pins and messages from the bound conversation.",
+  inputSchema: { session_id: REQUIRED_SESSION_ID },
+  _meta: APP_ONLY_META,
+}, ({ session_id }, extra) => {
+  assertConversationScope(session_id, extra);
+  clearBoard(DATA_DIR, session_id);
+  return textResult("Board cleared.");
+});
+
+server.registerTool(
+  "app_get_snapshot",
+  {
+    title: "App Snapshot",
+    description: "Internal UI polling endpoint.",
+    inputSchema: {
+      job_id: z.string().optional(),
+      refresh_git: z.boolean().optional(),
+      include_prompts: z.boolean().optional(),
+      include_responses: z.boolean().optional(),
+      scope: SCOPE_ENUM.optional(),
+      session_id: SESSION_ID_SCHEMA,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    const allJobs = reconcileIfNeeded();
+    const snap = await buildAppSnapshot(
+      args?.job_id,
+      Boolean(args?.refresh_git),
+      args.scope ?? "session",
+      sid,
+      { allJobs, includePrompts: args.include_prompts, includeResponses: args.include_responses }
+    );
+    maybeScheduleQuotaRefresh(allJobs);
+    updateChecker.maybeScheduleCheck();
+    return { content: [{ type: "text", text: "ok" }], structuredContent: snap };
+  }
+);
+
+server.registerTool("app_refresh_quota", {
+  title: "App Refresh Quota",
+  description: "Refresh Codex account quota for the sidebar.",
+  inputSchema: APP_SNAPSHOT_SELECTION,
+  _meta: APP_ONLY_META,
+}, async (args, extra) => {
+  const sid = appSessionId(args, extra);
+  const { quotaError } = await runMetadataProbe({ updateModels: false });
+  const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope ?? (sid ? "session" : "all"), sid);
+  return { ...textResult(quotaError || "ok", Boolean(quotaError)), structuredContent: snap };
+});
+
+server.registerTool("app_dismiss_update", {
+  title: "App Dismiss Update",
+  description: "Dismiss the indicated release if it is still available.",
+  inputSchema: { version: z.string().min(1), ...APP_SNAPSHOT_SELECTION },
+  _meta: APP_ONLY_META,
+}, async (args, extra) => {
+  const sid = appSessionId(args, extra);
+  const matchesAvailableUpdate = ({ dismissedUpdateVersion }) =>
+    updateChecker.getUpdateView({ dismissedVersion: dismissedUpdateVersion }).availableUpdate?.version === args.version;
+  if (matchesAvailableUpdate(store.refreshSettings())) {
+    try {
+      store.updateSettingsLocked((next) => {
+        if (matchesAvailableUpdate(next)) next.dismissedUpdateVersion = args.version;
+      });
+    } catch (error) {
+      return textResult(`保存更新设置失败: ${error.message}`, true);
+    }
+  }
+  const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope ?? (sid ? "session" : "all"), sid);
+  return { ...textResult("ok"), structuredContent: snap };
+});
+
+server.registerTool(
+  "app_update_settings",
+  {
+    title: "App Update Settings",
+    description: "Persist user-selected Codex defaults, Dragon-Speak level, and Markdown display preference.",
+    inputSchema: {
+      backend: BACKEND_ENUM.optional(),
+      model: z.string().min(1).optional(),
+      reasoning_effort: EFFORT_SCHEMA.optional(),
+      sandbox: SANDBOX_ENUM.optional(),
+      dragon_speak_level: DRAGON_SPEAK_ENUM.optional(),
+      render_markdown: z.boolean().optional(),
+      max_wait_seconds: z.number().min(5).max(50).optional(),
+      selected_job_id: z.string().optional(),
+      scope: SCOPE_ENUM.optional(),
+      session_id: SESSION_ID_SCHEMA,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    try {
+      store.updateSettingsLocked((next) => {
+        if (args.backend) next.backend = args.backend;
+        if (args.model) next.model = args.model.trim();
+        if (args.reasoning_effort) next.reasoningEffort = args.reasoning_effort;
+        if (args.sandbox) next.sandbox = args.sandbox;
+        if (args.dragon_speak_level !== undefined) next.dragonSpeakLevel = args.dragon_speak_level;
+        if (args.render_markdown !== undefined) next.renderMarkdown = args.render_markdown;
+        if (args.max_wait_seconds !== undefined) next.maxWaitSeconds = args.max_wait_seconds;
+      });
+    } catch (error) {
+      return textResult(`保存设置失败: ${error.message}`, true);
+    }
+    const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
+    if (args.dragon_speak_level !== undefined) {
+      snap.dragonSpeakContextText = dragonSpeakTracker.getContextText(snap.settings.dragonSpeakLevel);
+    }
+    return { content: [{ type: "text", text: "saved" }], structuredContent: snap };
+  }
+);
+
+server.registerTool("app_ack_dragon_context", {
+  description: "Acknowledge Dragon-Speak context attached by the app.",
+  inputSchema: { session_id: SESSION_ID_SCHEMA, level: DRAGON_SPEAK_ENUM, revision: z.number().int().min(0).optional() },
+  _meta: APP_ONLY_META,
+}, (args, extra) => {
+  const hostSid = extractSessionId(undefined, extra);
+  assertConversationScope(args.session_id, extra);
+  const targetSid = hostSid ?? args.session_id;
+  const current = store.refreshSettings();
+  const isFresh = current.dragonSpeakLevel === args.level &&
+    (args.revision === undefined || current.revision === args.revision);
+  if (isFresh && targetSid) {
+    dragonSpeakTracker.markSynced(targetSid, args.level);
+  }
+  return {
+    content: [{ type: "text", text: isFresh ? "ok" : "stale" }],
+    structuredContent: {
+      synced: Boolean(isFresh && targetSid),
+      stale: !isFresh,
+      level: current.dragonSpeakLevel,
+      revision: current.revision,
+      contextText: !isFresh ? dragonSpeakTracker.getContextText(current.dragonSpeakLevel) : undefined,
+    },
+  };
+});
+
+server.registerTool(
+  "app_control_engine",
+  {
+    title: "App Control Engine",
+    description: "Refresh the model catalog and account quota with a one-shot Codex app-server. Legacy start and restart refresh the catalog. Stop cancels an active refresh.",
+    inputSchema: {
+      action: z.enum(["refresh_models", "start", "stop", "restart"]),
+      ...APP_SNAPSHOT_SELECTION,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    let error;
+    if (args.action === "stop") {
+      metadataProbeInFlight?.client.dispose("已在侧边栏取消刷新", true);
+      metadataProbeInFlight = undefined;
+      lastEngineError = undefined;
+    } else {
+      ({ modelsError: error } = await runMetadataProbe({ bypassCooldown: true, updateModels: true }));
+    }
+    const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || (sid ? "session" : "all"), sid);
+    return { ...textResult(error || "ok", Boolean(error)), structuredContent: snap };
+  }
+);
+
+server.registerTool(
+  "app_abort_job",
+  {
+    title: "App Abort Job",
+    description: "Abort a running job from the sidebar UI.",
+    inputSchema: {
+      job_id: z.string(),
+      whip_count: z.number().int().min(0).optional(),
+      scope: SCOPE_ENUM.optional(),
+      session_id: SESSION_ID_SCHEMA,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    const scope = args.scope || (sid ? "session" : "all");
+    if (scope === "session" && !sid) return jobNotFound(args.job_id);
+    const result = abortJob(args.job_id, sid, "用户在侧边栏一键急停", args.whip_count);
+    if (!result) return jobNotFound(args.job_id);
+    const snap = await buildAppSnapshot(args.job_id, false, scope, sid);
+    return { ...textResult(result.message, !result.ok), structuredContent: snap };
+  }
+);
+
+server.registerTool(
+  "app_delete_job",
+  {
+    title: "App Delete Job",
+    description: "Delete a terminal job record from history.",
+    inputSchema: {
+      job_id: z.string(),
+      scope: SCOPE_ENUM.optional(),
+      session_id: SESSION_ID_SCHEMA,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    const scope = args.scope || (sid ? "session" : "all");
+    let job;
+    store.updateJobs((jobs) => {
+      if (scope === "session" && !sid) return;
+      job = findScopedJob(jobs, args.job_id, sid);
+      if (!job || job.status === "running" || job.worktreePath) return;
+      jobs.splice(jobs.indexOf(job), 1);
+      return [];
+    });
+    if (!job) return jobNotFound(args.job_id);
+    if (job.status === "running" || job.worktreePath) {
+      const snap = await buildAppSnapshot(args.job_id, false, scope, sid);
+      return {
+        isError: true,
+        content: [{ type: "text", text: job.status === "running"
+          ? "请先中止运行中的任务，再删除记录"
+          : "请先合并改动并清理独立 worktree，再删除记录" }],
+        structuredContent: snap,
+      };
+    }
+    const snap = await buildAppSnapshot(undefined, false, scope, sid);
+    return { content: [{ type: "text", text: "deleted" }], structuredContent: snap };
+  }
+);
+
+server.registerTool(
+  "app_toggle_new_thread",
+  {
+    title: "App Toggle New Thread",
+    description: "Arm or cancel starting a fresh worker thread on the next dispatch in this session.",
+    inputSchema: {
+      enabled: z.boolean().optional(),
+      ...APP_SNAPSHOT_SELECTION,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    if (!sid) return textResult("当前面板尚未绑定会话", true);
+    try {
+      store.updateSettingsLocked((next) => {
+        const list = new Set(next.newThreadSessions || []);
+        const shouldEnable = args.enabled !== undefined ? args.enabled : !list.has(sid);
+        if (shouldEnable) list.add(sid);
+        else list.delete(sid);
+        next.newThreadSessions = [...list];
+      });
+    } catch (error) {
+      return textResult(`保存新建线程标记失败: ${error.message}`, true);
+    }
+    const snap = await buildAppSnapshot(args.selected_job_id, false, args.scope || "session", sid);
+    return { content: [{ type: "text", text: snap.nextDispatchNewThread ? "armed" : "cleared" }], structuredContent: snap };
+  }
+);
+
+server.registerTool(
+  "app_clear_history",
+  {
+    title: "App Clear History",
+    description: "Clear terminal history for the bound session, or unscoped history in the All History view.",
+    inputSchema: {
+      scope: SCOPE_ENUM.optional(),
+      session_id: SESSION_ID_SCHEMA,
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args, extra) => {
+    const sid = appSessionId(args, extra);
+    const scope = args.scope || (sid ? "session" : "all");
+    if (scope === "all" || sid) {
+      store.updateJobs((jobs) => {
+        const retained = jobs.filter((job) => job.status === "running" || job.worktreePath ||
+          (scope === "session" && (!sid || job.sessionId !== sid)));
+        if (retained.length === jobs.length) return;
+        jobs.splice(0, jobs.length, ...retained);
+        return [];
+      });
+    }
+    const snap = await buildAppSnapshot(undefined, false, scope, sid);
+    return { content: [{ type: "text", text: "cleared" }], structuredContent: snap };
+  }
+);
+
+const shutdown = (reason) => {
+  try {
+    metadataProbeInFlight?.client.dispose(reason, true);
+  } finally {
+    process.exit(0);
+  }
+};
+process.on("SIGINT", () => shutdown("Proxy SIGINT"));
+process.on("SIGTERM", () => shutdown("Proxy SIGTERM"));
+process.stdin.on("end", () => shutdown("MCP stdin EOF"));
+process.stdin.on("close", () => shutdown("MCP stdin closed"));
+
+try {
+  const { unclaimed } = store.reconcileStaleJobs({ relaunchUnclaimed: true });
+  for (const job of unclaimed) launchRunner(job);
+} catch (error) {
+  // Keep the MCP server available even if jobs.json is corrupt; writes will surface the error.
+  process.emitWarning(`Startup job recovery failed (${error.code || error.name}): ${error.message}`);
+}
+try {
+  store.sweepExpiredTurnInputs();
+} catch (error) {
+  process.emitWarning(`Startup turn input sweep failed (${error.code || error.name}).`);
+}
+
+setInterval(() => {
+  if (Date.now() < nextReconcileAt) return;
+  reconcileIfNeeded();
+}, 1_000).unref();
+
+const transport = new StdioServerTransport();
+await server.connect(transport);

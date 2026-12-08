@@ -1,0 +1,30 @@
+{
+  "name": "codex-overseer",
+  "version": "2.0.0",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ZHlo-404/agy-whip-codex.git"
+  },
+  "homepage": "https://github.com/ZHlo-404/agy-whip-codex#readme",
+  "bugs": {
+    "url": "https://github.com/ZHlo-404/agy-whip-codex/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "dompurify": "^3.5.1",
+    "esbuild": "^0.25.0",
+    "marked": "^18.4.0"
+  }
+}

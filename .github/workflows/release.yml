@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to package and publish (e.g. v2.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Verify release tag matches manifest versions
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: $TAG (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          PKG_VER="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+          PLUGIN_VER="$(node -p "JSON.parse(require('node:fs').readFileSync('plugin.json','utf8')).version")"
+          if [ "$PKG_VER" != "$VERSION" ] || [ "$PLUGIN_VER" != "$VERSION" ]; then
+            echo "Version mismatch: tag=$VERSION package.json=$PKG_VER plugin.json=$PLUGIN_VER" >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Install dependencies, check syntax, and build UI
+        run: |
+          npm ci --no-audit --no-fund
+          node --check src/server.mjs
+          node --check src/job-store.mjs
+          node --check src/codex-runtime.mjs
+          node --check src/rate-limits.mjs
+          node --check src/workspace.mjs
+          node --check src/update-check.mjs
+          node --check src/board-store.mjs
+          node --check src/dragon-speak.mjs
+          node --check scripts/job-runner.mjs
+          node --check scripts/board-mcp.mjs
+          node --check scripts/wait-job.mjs
+          npm run build:ui
+
+      - name: Prune devDependencies and verify pure-JS runtime bundle
+        run: |
+          npm prune --omit=dev
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            const platformSpecific = Object.entries(lock.packages || {})
+              .filter(([k, v]) => k && !v.dev && (v.os || v.cpu || v.hasInstallScript))
+              .map(([k]) => k);
+            if (platformSpecific.length > 0) {
+              console.error("Platform-specific runtime deps found:", platformSpecific);
+              process.exit(1);
+            }
+          '
+
+      - name: Stage cross-platform prebuilt archives
+        run: |
+          STAGE_ROOT="$(mktemp -d)"
+          PKG_DIR="$STAGE_ROOT/agy-whip-codex"
+          OUT_DIR="$RUNNER_TEMP/release-assets"
+          mkdir -p "$PKG_DIR/assets" "$OUT_DIR"
+
+          cp plugin.json mcp_config.json package.json package-lock.json LICENSE THIRD_PARTY_NOTICES.md README.md README.en.md "$PKG_DIR/"
+          cp assets/logo.png assets/logo.svg "$PKG_DIR/assets/"
+          cp -r dist node_modules rules scripts skills src "$PKG_DIR/"
+          chmod +x "$PKG_DIR/scripts/launch-mcp.sh"
+
+          ZIP_FILE="$OUT_DIR/agy-whip-codex-${RELEASE_TAG}.zip"
+          TAR_FILE="$OUT_DIR/agy-whip-codex-${RELEASE_TAG}.tar.gz"
+
+          (cd "$STAGE_ROOT" && zip -qr "$ZIP_FILE" agy-whip-codex)
+          tar -czf "$TAR_FILE" -C "$STAGE_ROOT" agy-whip-codex
+
+          (cd "$OUT_DIR" && sha256sum "agy-whip-codex-${RELEASE_TAG}.zip" "agy-whip-codex-${RELEASE_TAG}.tar.gz" > SHA256SUMS.txt)
+          ls -lh "$OUT_DIR"
+          cat "$OUT_DIR/SHA256SUMS.txt"
+          echo "OUT_DIR=$OUT_DIR" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG_BODY=""
+          if [ "$(git cat-file -t "refs/tags/${RELEASE_TAG}" 2>/dev/null)" = "tag" ]; then
+            TAG_BODY="$(git for-each-ref "refs/tags/${RELEASE_TAG}" --format='%(contents:body)')"
+          fi
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          {
+            printf '## agy-whip-codex %s（Codex 监工）\n\n' "$RELEASE_TAG"
+            if [ -n "$(printf '%s' "$TAG_BODY" | tr -d '[:space:]')" ]; then
+              printf '### 更新内容\n\n%s\n\n' "$TAG_BODY"
+            fi
+            cat <<EOF
+          ### 开箱即用安装（免 \`npm ci\` / 免构建，Windows · macOS · Linux 通用）
+
+          下载下方 \`agy-whip-codex-${RELEASE_TAG}.zip\`（或 \`.tar.gz\`），直接解压到 Antigravity 插件目录即可使用（已预编译 \`dist/monitor.html\` 并附带纯 JS 运行时依赖）：
+
+          - **Windows**：解压到 \`%USERPROFILE%\\.gemini\\config\\plugins\\\`（解压后目录为 \`...\\plugins\\agy-whip-codex\\\`）
+          - **macOS / Linux**：\`tar -xzf agy-whip-codex-${RELEASE_TAG}.tar.gz -C ~/.gemini/config/plugins/\`
+
+          > 前置要求：Node.js >= 20 与已登录的官方 Codex CLI / Desktop（支持 \`codex app-server --stdio\`）。
+
+          ---
+
+          EOF
+          } > "$NOTES_FILE"
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "$OUT_DIR/agy-whip-codex-${RELEASE_TAG}.zip" \
+              "$OUT_DIR/agy-whip-codex-${RELEASE_TAG}.tar.gz" \
+              "$OUT_DIR/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              "$OUT_DIR/agy-whip-codex-${RELEASE_TAG}.zip" \
+              "$OUT_DIR/agy-whip-codex-${RELEASE_TAG}.tar.gz" \
+              "$OUT_DIR/SHA256SUMS.txt" \
+              --verify-tag \
+              --title "agy-whip-codex ${RELEASE_TAG}" \
+              --notes-file "$NOTES_FILE" \
+              --generate-notes
+          fi
